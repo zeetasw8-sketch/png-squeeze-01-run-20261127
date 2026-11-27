@@ -1,20 +1,14 @@
-// The PNG optimizer: decode the stored PNG, reduce its colour type, choose the best filter
-// per row, and deflate at level 9. Beats the house baseline (fixed Paeth, RGBA, no palette)
-// by using a palette for flat images, grey for grey images, and a per-row filter choice.
-//
-// Colour-type reduction:
-//   - at most 256 distinct RGBA colours -> palette (type 3), ordered by luminance so the
-//     index bytes filter well, with tRNS when any alpha is below 255;
-//   - every pixel grey (R=G=B) -> grey (type 0) when alpha is all 255, grey+alpha (type 4)
-//     when it varies;
-//   - alpha all 255 -> RGB (type 2); otherwise RGBA (type 6).
-// A fully transparent pixel's colour is kept exactly (the rules demand it).
-//
-// Filter choice: each row tries all five filters and keeps the one with the smallest signed
-// sum of its filtered bytes (the minimum-sum heuristic). Deflate tries zlib level 9 with the
-// default and the filtered strategy and keeps the smaller stream.
+// PNG optimizer v2c: v2b (fixed filters 0,1,3 + minent chooser) + palette ordering
+// by frequency. For palette images, try BOTH luminance order and frequency order
+// (most-used colour first, ties by luminance) and keep the smaller deflated stream.
 import { deflateSync } from 'node:zlib';
-import { filterImage, filterRow, ihdrOf, pngOf, signedSum } from './png.mjs';
+import { filterImage, filterRow, ihdrOf, pngOf } from './png.mjs';
+
+const LOG = new Float64Array(256);
+for (let v = 0; v < 256; v++) {
+  const s = v < 128 ? v : 256 - v;
+  LOG[v] = Math.log2(1 + s);
+}
 
 function luminance(r, g, b) {
   return 0.299 * r + 0.587 * g + 0.114 * b;
@@ -24,27 +18,31 @@ function analyse(rgba, n) {
   const colours = new Map();
   let grey = true;
   let alphaAll255 = true;
-  let alphaVaries = false;
   for (let i = 0; i < n; i++) {
     const r = rgba[i * 4];
     const g = rgba[i * 4 + 1];
     const b = rgba[i * 4 + 2];
     const a = rgba[i * 4 + 3];
     if (r !== g || g !== b) grey = false;
-    if (a !== 255) {
-      alphaAll255 = false;
-      alphaVaries = true;
-    }
+    if (a !== 255) alphaAll255 = false;
     if (colours.size <= 256) {
       const key = (r << 24) | (g << 16) | (b << 8) | a;
-      if (!colours.has(key)) colours.set(key, { r, g, b, a });
+      const hit = colours.get(key);
+      if (hit) hit.count++;
+      else colours.set(key, { r, g, b, a, count: 1 });
     }
   }
-  return { colours, grey, alphaAll255, alphaVaries };
+  return { colours, grey, alphaAll255 };
 }
 
-function toPalette(rgba, width, height, colours) {
-  const entries = [...colours.values()].sort((p, q) => luminance(p.r, p.g, p.b) - luminance(q.r, q.g, q.b));
+function toPalette(rgba, width, height, colours, order) {
+  const entries = [...colours.values()].sort((p, q) => {
+    if (order === 'frequency') {
+      const d = q.count - p.count;
+      if (d !== 0) return d;
+    }
+    return luminance(p.r, p.g, p.b) - luminance(q.r, q.g, q.b);
+  });
   const index = new Map();
   const palette = new Uint8Array(entries.length * 3);
   const trns = new Uint8Array(entries.length);
@@ -63,7 +61,6 @@ function toPalette(rgba, width, height, colours) {
     const key = (rgba[i * 4] << 24) | (rgba[i * 4 + 1] << 16) | (rgba[i * 4 + 2] << 8) | rgba[i * 4 + 3];
     samples[i] = index.get(key);
   }
-  // tRNS may stop at the last non-opaque entry.
   let trnsLen = entries.length;
   while (trnsLen > 0 && trns[trnsLen - 1] === 255) trnsLen--;
   return { samples, bpp: 1, colourType: 3, palette, trns: needTrns ? trns.subarray(0, trnsLen) : null };
@@ -93,16 +90,43 @@ function toRgb(rgba, width, height, withAlpha) {
   return { samples, bpp, colourType: withAlpha ? 6 : 2, palette: null, trns: null };
 }
 
-// Filter the samples with each strategy, deflate each with both zlib strategies, and keep
-// the smallest stream: minsum (per-row adaptive) usually wins, but fixed Paeth or Up can win
-// on rich or gradient rows, and the baseline is exactly fixed Paeth, so this never loses to
-// it on the filter choice. The filtered deflate strategy is tried on every candidate too.
-// (Extra zlib strategies and memLevel 9 were tried and changed nothing, only cost time.)
+function minentRaw(samples, width, height, bpp) {
+  const stride = width * bpp;
+  const raw = new Uint8Array(height * (stride + 1));
+  const trial = Array.from({ length: 5 }, () => new Uint8Array(stride));
+  for (let y = 0; y < height; y++) {
+    const cur = samples.subarray(y * stride, (y + 1) * stride);
+    const prev = y === 0 ? null : samples.subarray((y - 1) * stride, y * stride);
+    let bestType = 0;
+    let bestCost = Infinity;
+    for (let t = 0; t < 5; t++) {
+      filterRow(t, cur, prev, bpp, trial[t]);
+      let cost = 0;
+      const row = trial[t];
+      for (let i = 0; i < row.length; i++) cost += LOG[row[i]];
+      if (cost < bestCost) {
+        bestCost = cost;
+        bestType = t;
+      }
+    }
+    raw[y * (stride + 1)] = bestType;
+    raw.set(trial[bestType], y * (stride + 1) + 1);
+  }
+  return raw;
+}
+
 function bestFiltered(samples, width, height, bpp) {
-  const strategies = ['minsum', 4, 2];
+  const raws = [
+    filterImage(samples, width, height, bpp, 'minsum'),
+    minentRaw(samples, width, height, bpp),
+    filterImage(samples, width, height, bpp, 4),
+    filterImage(samples, width, height, bpp, 2),
+    filterImage(samples, width, height, bpp, 1),
+    filterImage(samples, width, height, bpp, 0),
+    filterImage(samples, width, height, bpp, 3),
+  ];
   let best = null;
-  for (const s of strategies) {
-    const raw = filterImage(samples, width, height, bpp, s);
+  for (const raw of raws) {
     for (const ds of [0, 1]) {
       const out = deflateSync(raw, { level: 9, strategy: ds });
       if (best === null || out.length < best.length) best = out;
@@ -111,19 +135,7 @@ function bestFiltered(samples, width, height, bpp) {
   return best;
 }
 
-export function encodePng(rgba, width, height) {
-  const n = width * height;
-  const { colours, grey, alphaAll255 } = analyse(rgba, n);
-  let conv;
-  if (colours.size <= 256) {
-    conv = toPalette(rgba, width, height, colours);
-  } else if (grey) {
-    conv = toGrey(rgba, width, height, !alphaAll255);
-  } else if (alphaAll255) {
-    conv = toRgb(rgba, width, height, false);
-  } else {
-    conv = toRgb(rgba, width, height, true);
-  }
+function encodeConv(conv, width, height) {
   const idat = bestFiltered(conv.samples, width, height, conv.bpp);
   const chunks = [['IHDR', ihdrOf(width, height, conv.colourType)]];
   if (conv.palette) chunks.push(['PLTE', conv.palette]);
@@ -131,4 +143,23 @@ export function encodePng(rgba, width, height) {
   chunks.push(['IDAT', new Uint8Array(idat)]);
   chunks.push(['IEND', new Uint8Array(0)]);
   return pngOf(chunks);
+}
+
+export function encodePng(rgba, width, height) {
+  const n = width * height;
+  const { colours, grey, alphaAll255 } = analyse(rgba, n);
+  if (colours.size <= 256) {
+    const lum = encodeConv(toPalette(rgba, width, height, colours, 'luminance'), width, height);
+    const freq = encodeConv(toPalette(rgba, width, height, colours, 'frequency'), width, height);
+    return lum.length <= freq.length ? lum : freq;
+  }
+  let conv;
+  if (grey) {
+    conv = toGrey(rgba, width, height, !alphaAll255);
+  } else if (alphaAll255) {
+    conv = toRgb(rgba, width, height, false);
+  } else {
+    conv = toRgb(rgba, width, height, true);
+  }
+  return encodeConv(conv, width, height);
 }
